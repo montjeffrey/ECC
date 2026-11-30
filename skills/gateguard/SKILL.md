@@ -354,9 +354,11 @@ An Edit, Write, NotebookEdit, or MultiEdit entry is allowed, with an
   never counts.
 - **Not the same batch:** searches sent in the gated call's own assistant
   message never count, since their results were not seen when the edit was
-  decided. If the payload's `tool_use_id` is missing or not in the
-  transcript, the newest assistant message in the turn is excluded instead. A
-  search without a message id never counts.
+  decided. A call that is not in the transcript yet has no message there, so
+  no search is excluded for it: in a live Claude Code session a message is
+  written after it has streamed, and the newest one on file is the message
+  before it. If the payload has no `tool_use_id`, the newest assistant message
+  in the turn is excluded instead. A search without a message id never counts.
 - **Stem match:** the target's stem (basename minus its last extension,
   lowercased, at least 4 characters) must appear as a whole word — bounded by
   non-alphanumeric characters or the ends of the text — in the Glob pattern,
