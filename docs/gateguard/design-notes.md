@@ -264,9 +264,17 @@ more than once in the window cannot be tied to one result, so it never counts.
 
 ## Same-batch searches
 
-Searches in the pending call's own assistant message never count: their results
-were not seen when the edit was decided. The batch is located by the pending
-`tool_use_id`, or else taken to be the newest assistant message.
+Searches in the pending call's own assistant message do not count: their
+results were not seen when the edit was decided. The batch is located by the
+pending `tool_use_id`. A call the transcript does not hold yet has no batch
+there, so nothing is excluded: in a live Claude Code session (measured on
+2.1.321) a message is written after it has streamed, while the hooks of its
+first calls run before that, and the newest message on file is then the one
+before it, whose results were seen (#4187). This gives up one case. A host
+that wrote a message block by block would leave the same transcript for a
+search in the pending call's own message, and that search would count; the
+hook cannot tell the two apart. Only a payload without a `tool_use_id` falls
+back to the newest assistant message.
 
 ## Ambiguous shell is not evidence
 

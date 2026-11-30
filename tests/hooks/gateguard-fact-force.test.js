@@ -6780,7 +6780,7 @@ function runTests() {
     assertScopeCredited(scopeEdit('src/payment.py', scopeTurn(...searchRecords('toolu_m1q', 'Glob', { pattern: 'src/payment.md' }))), 'file lookup beside the target');
   });
 
-  gateCase('same-batch searches are excluded when the pending call cannot be located', () => {
+  gateCase('same-batch searches are excluded; a call not in the transcript yet keeps the searches before it (#4187)', () => {
     const edit = scopePath(`src/payment.py`);
     const sameBatch = writeTranscript(
       [humanRecord('fix'), assistantMessage('g1', 'msg_B', 'Grep', { pattern: 'payment' }), assistantMessage('e1', 'msg_B', 'Edit', { file_path: edit }), toolResult('g1')],
@@ -6789,7 +6789,9 @@ function runTests() {
     assertScopeDenied(scopeEdit('src/payment.py', sameBatch), 'no tool_use_id: newest message excluded');
     assertScopeDenied(scopeEdit('src/payment.py', sameBatch, { tool_use_id: 'e1' }), 'tool_use_id located');
     const notYet = writeTranscript([humanRecord('fix'), assistantMessage('g2', 'msg_C', 'Grep', { pattern: 'payment' }), toolResult('g2')], { pending: false });
-    assertScopeDenied(scopeEdit('src/payment.py', notYet, { tool_use_id: 'e2' }), 'tool_use_id not in transcript yet');
+    // A message is written once it has streamed, after the hooks of its first calls ran: msg_C is the message before.
+    assertScopeCredited(scopeEdit('src/payment.py', notYet, { tool_use_id: 'e2' }), 'tool_use_id not in transcript yet: the search is from an earlier message');
+    assertScopeDenied(scopeEdit('src/payment.py', notYet, { tool_use_id: null }), 'no tool_use_id, nothing newer: newest message excluded');
     const noMsgId = writeTranscript([
       humanRecord('fix'),
       { type: 'assistant', uuid: nextUuid(), message: { role: 'assistant', content: [{ type: 'tool_use', id: 'g3', name: 'Grep', input: { pattern: 'payment' } }] } },
