@@ -73,7 +73,10 @@ const ALIAS_PARAMETER_ABBREVIATIONS = Object.freeze({
   ov: 'outvariable', ob: 'outbuffer', pv: 'pipelinevariable',
   wi: 'whatif', cf: 'confirm', vb: 'verbose', db: 'debug',
 });
-const MAX_SCAN_DEPTH = 4;
+// Work budget for nested scans; the scan fails closed past it. Every (), $(),
+// @(), {}, @{} and method-call paren counts as one level, so a cap of 4
+// reported ordinary read-only one-liners and data literals as destructive.
+const MAX_SCAN_DEPTH = 8;
 const MAX_CONTEXT_LENGTH = 4096;
 const DYNAMIC_EXECUTION_MARKER = '__ecc_dynamic_execution__';
 

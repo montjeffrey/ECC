@@ -414,12 +414,41 @@ test('ignores an invalid EncodedCommand payload without throwing', () => {
 
 test('bounds deeply nested encoded commands and reports conservative evidence', () => {
   let command = 'Remove-Item -Recurse C:/tmp/demo';
-  for (let depth = 0; depth < 8; depth += 1) {
+  // One layer more than MAX_SCAN_DEPTH (8).
+  for (let depth = 0; depth < 9; depth += 1) {
     const payload = Buffer.from(command, 'utf16le').toString('base64');
     command = `pwsh -EncodedCommand ${payload}`;
   }
 
   expectRules(command, [RULES.SCAN_DEPTH_EXCEEDED]);
+});
+
+test('does not report ordinary read-only nesting as a scan-depth failure', () => {
+  // Every (), $(), @(), {}, @{} and method-call paren is one container level,
+  // so plain report one-liners and data literals reach 5-6 levels with no
+  // nested shell involved.
+  expectSafe('if($a){ $x | ForEach-Object { "$(@($_.v | ForEach-Object { $_.s }) -join 1)" } }');
+  expectSafe('$h=@{a=@{b=@{c=@{d=@{e=1}}}}}');
+  expectSafe('((((((1))))))');
+  expectSafe('$x.A($y.B($z.C($w.D($v.E(1)))))');
+  // Two read-only settings reports that were denied as destructive.
+  expectSafe(String.raw`if (Test-Path $ip) { $p = Get-Content $ip -Raw | ConvertFrom-Json; $p.plugins.PSObject.Properties | ForEach-Object { "$($_.Name) scope=$(@($_.Value | ForEach-Object { $_.scope }) -join '/')" } } else { "not found" }`);
+  expectSafe(String.raw`if ($j.hooks) { $j.hooks.PSObject.Properties | ForEach-Object { $ev = $_.Name; foreach ($g in $_.Value) { foreach ($h in $g.hooks) { $c = "$($h.command)"; if ($c.Length -gt 160) { $c = $c.Substring(0,160) + '...' }; "$ev [$($g.matcher)] $($h.type) timeout=$($h.timeout) :: $c" } } } }`);
+});
+
+test('still classifies destructive commands under ordinary nesting and bounds the scan', () => {
+  const nest = (depth, body) => {
+    let command = body;
+    for (let level = 0; level < depth; level += 1) {
+      command = `if ($true) { ${command} }`;
+    }
+    return command;
+  };
+  const destructive = 'Remove-Item -Recurse -Force C:/tmp/demo';
+
+  // 8 levels is the last depth that is scanned; 9 fails closed.
+  expectRules(nest(8, destructive), [RULES.REMOVE_RECURSE, RULES.REMOVE_FORCE]);
+  expectRules(nest(9, destructive), [RULES.SCAN_DEPTH_EXCEEDED]);
 });
 
 test('classifies destructive commands in executable PowerShell containers', () => {
