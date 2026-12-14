@@ -1577,6 +1577,24 @@ function isDestructiveBash(command) {
 }
 
 /**
+ * Predicate handed to the PowerShell scanner for each executable segment it
+ * reaches at any nesting depth. The scanner's tokens are already unquoted
+ * words (`git.exe`, `& 'git'` and `git -c x=y clean -fd` arrive as
+ * `git` / `git.exe` followed by arguments), the shape findGitSubcommand
+ * reads, so the Bash rule table is reused unchanged.
+ *
+ * @param {string[]} tokens
+ * @returns {boolean}
+ */
+function isDestructivePowerShellExternalCommand(tokens) {
+  return Array.isArray(tokens) && isDestructiveGit(tokens);
+}
+
+const POWERSHELL_DESTRUCTIVE_OPTIONS = Object.freeze({
+  isDestructiveExternalCommand: isDestructivePowerShellExternalCommand
+});
+
+/**
  * Return the stable, non-sensitive rule IDs that drive the destructive gate.
  * PowerShell also passes through the existing Bash-compatible classifier so
  * shell-agnostic git, SQL, and operator-configured rules retain coverage.
@@ -1592,7 +1610,7 @@ function classifyDestructiveCommand(toolName, command) {
 
   const findings = [
     ...(isDestructiveBash(command) ? ['gateguard.bash-compatible-destructive'] : []),
-    ...(normalizedTool === 'powershell' ? classifyPowerShellDestructiveCommand(command) : []),
+    ...(normalizedTool === 'powershell' ? classifyPowerShellDestructiveCommand(command, POWERSHELL_DESTRUCTIVE_OPTIONS) : []),
   ];
   return [...new Set(findings)];
 }

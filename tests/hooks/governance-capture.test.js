@@ -345,7 +345,12 @@ async function runTests() {
       },
       {
         command: 'git switch --discard-changes',
-        expectedRules: ['gateguard.bash-compatible-destructive'],
+        expectedRules: ['gateguard.bash-compatible-destructive', 'powershell.git.destructive'],
+      },
+      {
+        // Compact blocks are invisible to the Bash-compatible pass.
+        command: 'if($ready){git reset --hard}',
+        expectedRules: ['powershell.git.destructive'],
       },
     ];
 

@@ -4347,6 +4347,137 @@ function runTests() {
     passed++;
   else failed++;
 
+  // Compact `if($a){git ...}` blocks are invisible to the Bash-compatible
+  // pass, so the PowerShell scan must classify destructive git itself at every
+  // depth it reaches.
+  {
+    const GIT_RULE = 'powershell.git.destructive';
+    const nestCompact = (depth, body) => {
+      let command = body;
+      for (let level = 0; level < depth; level += 1) command = `if($true){${command}}`;
+      return command;
+    };
+    const destructiveGit = ['git reset --hard', 'git clean -fd', 'git checkout -- .', 'git push --force'];
+    const readOnlyGit = [
+      'git status',
+      'git log --oneline',
+      'git diff',
+      'git show HEAD',
+      'git branch --list',
+      'git reset --soft HEAD~1',
+      'git stash list',
+      'git restore --staged .',
+      'git push origin feature',
+      'git checkout main'
+    ];
+
+    if (
+      test('classifies the reviewer nested git reset --hard example as destructive for PowerShell', () => {
+        const hook = loadDirectHook();
+        const command = 'if($true){if($true){if($true){if($true){if($true){git reset --hard}}}}}';
+        assert.ok(hook.classifyDestructiveCommand('PowerShell', command).includes(GIT_RULE));
+        clearState();
+        const result = runPowerShellHook({ tool_name: 'PowerShell', tool_input: { command } });
+        assert.strictEqual(result.code, 0, 'hook should exit 0');
+        const output = parseOutput(result.stdout);
+        assert.strictEqual(output.hookSpecificOutput?.permissionDecision, 'deny');
+        assert.match(output.hookSpecificOutput.permissionDecisionReason, /Destructive command detected/);
+        // Challenge is first-attempt only: the retry is allowed.
+        const retry = parseOutput(runPowerShellHook({ tool_name: 'PowerShell', tool_input: { command } }).stdout);
+        assert.notStrictEqual(retry.hookSpecificOutput?.permissionDecision, 'deny');
+      })
+    )
+      passed++;
+    else failed++;
+
+    if (
+      test('classifies compact destructive git as destructive for PowerShell at every depth', () => {
+        const hook = loadDirectHook();
+        for (const body of destructiveGit) {
+          for (const depth of [0, 1, 4, 5, 8]) {
+            const command = nestCompact(depth, body);
+            assert.deepStrictEqual(
+              hook.classifyDestructiveCommand('PowerShell', command).filter(id => id === GIT_RULE),
+              [GIT_RULE],
+              `depth ${depth}: ${command}`
+            );
+          }
+          assert.deepStrictEqual(
+            hook.classifyDestructiveCommand('PowerShell', nestCompact(9, body)),
+            ['powershell.scan-depth-exceeded'],
+            `depth 9 must fail closed: ${body}`
+          );
+        }
+      })
+    )
+      passed++;
+    else failed++;
+
+    if (
+      test('classifies destructive git spellings as destructive for PowerShell', () => {
+        const hook = loadDirectHook();
+        for (const command of [
+          'git.exe -C repo reset --hard',
+          '& git reset --hard',
+          "& 'git' reset --hard",
+          'git -c x=y clean -fd',
+          '1,2 | ForEach-Object { git reset --hard }',
+          '& {git reset --hard}',
+          "pwsh -Command 'if($true){git reset --hard}'",
+          'function wipe { if($a){git reset --hard} }; if($b){wipe}',
+          'Start-Process git "reset --hard"',
+          'Start-Process -FilePath git -ArgumentList reset,--hard -Wait'
+        ]) {
+          assert.ok(
+            hook.classifyDestructiveCommand('PowerShell', command).includes(GIT_RULE),
+            `should be destructive: ${command}`
+          );
+        }
+      })
+    )
+      passed++;
+    else failed++;
+
+    if (
+      test('does not classify read-only or quoted git as destructive for PowerShell at any depth', () => {
+        const hook = loadDirectHook();
+        for (const body of readOnlyGit) {
+          for (const depth of [0, 1, 4, 5, 8]) {
+            const command = nestCompact(depth, body);
+            assert.deepStrictEqual(hook.classifyDestructiveCommand('PowerShell', command), [], command);
+          }
+        }
+        for (const command of [
+          "Write-Output 'git reset --hard'",
+          "if($a){Write-Output 'git reset --hard'}",
+          '# git reset --hard',
+          '<# git reset --hard #> Write-Output ok'
+        ]) {
+          assert.deepStrictEqual(hook.classifyDestructiveCommand('PowerShell', command), [], command);
+        }
+      })
+    )
+      passed++;
+    else failed++;
+
+    if (
+      test('never reports the PowerShell git rule for the Bash tool', () => {
+        const hook = loadDirectHook();
+        for (const body of destructiveGit) {
+          for (const depth of [1, 5, 8]) {
+            const command = nestCompact(depth, body);
+            assert.ok(!hook.classifyDestructiveCommand('Bash', command).includes(GIT_RULE), command);
+          }
+        }
+        assert.deepStrictEqual(hook.classifyDestructiveCommand('Bash', 'git reset --hard'), [
+          'gateguard.bash-compatible-destructive'
+        ]);
+      })
+    )
+      passed++;
+    else failed++;
+  }
+
   if (
     test('allows benign PowerShell after the shared routine shell gate is satisfied', () => {
       clearState();
