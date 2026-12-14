@@ -23,6 +23,7 @@ const RULE_IDS = Object.freeze({
   CMD_RECURSIVE_DELETE: 'powershell.cmd.recursive-delete',
   DYNAMIC_EXECUTION: 'powershell.dynamic-execution',
   SCAN_DEPTH_EXCEEDED: 'powershell.scan-depth-exceeded',
+  GIT_DESTRUCTIVE: 'powershell.git.destructive',
 });
 
 const DELETE_COMMANDS = new Set([
@@ -73,7 +74,10 @@ const ALIAS_PARAMETER_ABBREVIATIONS = Object.freeze({
   ov: 'outvariable', ob: 'outbuffer', pv: 'pipelinevariable',
   wi: 'whatif', cf: 'confirm', vb: 'verbose', db: 'debug',
 });
-const MAX_SCAN_DEPTH = 4;
+// Work budget for nested scans; the scan fails closed past it. Every (), $(),
+// @(), {}, @{} and method-call paren counts as one level, so a cap of 4
+// reported ordinary read-only one-liners and data literals as destructive.
+const MAX_SCAN_DEPTH = 8;
 const MAX_CONTEXT_LENGTH = 4096;
 const DYNAMIC_EXECUTION_MARKER = '__ecc_dynamic_execution__';
 
@@ -1242,8 +1246,15 @@ function decodeUtf16LeBase64(value) {
   return decoded;
 }
 
-function createScanState() {
+/**
+ * @param {{ isDestructiveExternalCommand?: (tokens: string[]) => boolean }} [options]
+ *   Optional caller-supplied predicate over a segment's executable tokens.
+ *   Without it the scan never reports external-command findings.
+ */
+function createScanState(options = {}) {
+  const predicate = options && options.isDestructiveExternalCommand;
   return {
+    isDestructiveExternalCommand: typeof predicate === 'function' ? predicate : null,
     deferredFunctions: new Map(),
     invokedCommands: new Set(),
     pendingInvocations: [],
@@ -1564,6 +1575,7 @@ function scanCmdWords(inputWords, scan, wrapperDepth = 0) {
   if (CMD_DELETE_COMMANDS.has(firstCommand) && words.slice(1).some(word => /^[-/]s$/i.test(word))) {
     scan.findings.add(RULE_IDS.CMD_RECURSIVE_DELETE);
   }
+  scanExternalCommand(words, scan.findings, scan.scanState);
 }
 
 function scanCmd(tokens, depth, findings, analysis, scanState) {
@@ -1724,7 +1736,19 @@ function scanStartProcess(tokens, depth, findings, analysis, scanState) {
 
   const { executable, argumentParts } = startProcessTarget(tokens, quotedTokens);
   const nestedCommand = commandBasename(executable);
-  if (!POWERSHELL_COMMANDS.has(nestedCommand) && nestedCommand !== 'cmd') return;
+  const nestsShell = POWERSHELL_COMMANDS.has(nestedCommand) || nestedCommand === 'cmd';
+  if (!nestsShell) {
+    // Other targets are only offered to the caller's predicate, and only with a literal argument list.
+    if (!scanState.isDestructiveExternalCommand || !executable) return;
+    const literalList = argumentParts ? normalizeArgumentList(argumentParts) : '';
+    if (literalList.includes('$')) return;
+    scanExternalCommand(
+      [executable, ...literalList.split(/[\s,]+/).filter(Boolean)],
+      findings,
+      scanState
+    );
+    return;
+  }
 
   let argumentList = argumentParts ? normalizeArgumentList(argumentParts) : '';
   const argumentReference = variableReference(argumentList);
@@ -2097,6 +2121,23 @@ function scanInvokeExpression(tokens, scan) {
   }
 }
 
+/**
+ * Report RULE_IDS.GIT_DESTRUCTIVE when the caller's predicate classifies this
+ * segment's executable tokens as a destructive external command. The segment
+ * has already been through executableSegment, so quoted-string arguments and
+ * comments never reach here as commands.
+ */
+function scanExternalCommand(tokens, findings, state) {
+  const predicate = state.isDestructiveExternalCommand;
+  if (!predicate || tokens.length === 0) return;
+  try {
+    if (predicate([...tokens])) findings.add(RULE_IDS.GIT_DESTRUCTIVE);
+  } catch {
+    // A failing predicate must not break the gate: fail closed.
+    findings.add(RULE_IDS.GIT_DESTRUCTIVE);
+  }
+}
+
 function scanCommandFamily(commandName, tokens, upstreamTokens, scan) {
   const { findings, state } = scan;
   if (POWERSHELL_COMMANDS.has(commandName)) {
@@ -2136,6 +2177,7 @@ function scanStatementSegment(statement, index, scan) {
     scanCallOperatorReference(tokens, statement[index - 1], scan);
   }
   scanCommandFamily(commandName, tokens, statement[index - 1], scan);
+  scanExternalCommand(tokens, findings, state);
 
   return {
     deletes: scanDeleteSegment(tokens, findings, executable.quotedTokens),
@@ -2216,11 +2258,18 @@ function resolveDeferredFunctions(findings, analysis, state) {
   state.resolvingFunctions = false;
 }
 
-function classifyPowerShellDestructiveCommand(command) {
+/**
+ * @param {string} command
+ * @param {{ isDestructiveExternalCommand?: (tokens: string[]) => boolean }} [options]
+ *   Optional predicate that decides whether an external command (for example
+ *   `git reset --hard`) is destructive; true adds RULE_IDS.GIT_DESTRUCTIVE.
+ * @returns {string[]}
+ */
+function classifyPowerShellDestructiveCommand(command, options = {}) {
   if (typeof command !== 'string' || !command.trim()) return [];
 
   const findings = new Set();
-  const state = createScanState();
+  const state = createScanState(options);
   scanPowerShell(command, 0, findings, null, {}, state);
   resolveDeferredFunctions(findings, null, state);
   return [...findings];

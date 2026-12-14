@@ -2,6 +2,7 @@
 
 const assert = require('assert');
 const {
+  RULE_IDS,
   classifyPowerShellDestructiveCommand,
 } = require('../../scripts/lib/powershell-destructive-command');
 
@@ -414,12 +415,41 @@ test('ignores an invalid EncodedCommand payload without throwing', () => {
 
 test('bounds deeply nested encoded commands and reports conservative evidence', () => {
   let command = 'Remove-Item -Recurse C:/tmp/demo';
-  for (let depth = 0; depth < 8; depth += 1) {
+  // One layer more than MAX_SCAN_DEPTH (8).
+  for (let depth = 0; depth < 9; depth += 1) {
     const payload = Buffer.from(command, 'utf16le').toString('base64');
     command = `pwsh -EncodedCommand ${payload}`;
   }
 
   expectRules(command, [RULES.SCAN_DEPTH_EXCEEDED]);
+});
+
+test('does not report ordinary read-only nesting as a scan-depth failure', () => {
+  // Every (), $(), @(), {}, @{} and method-call paren is one container level,
+  // so plain report one-liners and data literals reach 5-6 levels with no
+  // nested shell involved.
+  expectSafe('if($a){ $x | ForEach-Object { "$(@($_.v | ForEach-Object { $_.s }) -join 1)" } }');
+  expectSafe('$h=@{a=@{b=@{c=@{d=@{e=1}}}}}');
+  expectSafe('((((((1))))))');
+  expectSafe('$x.A($y.B($z.C($w.D($v.E(1)))))');
+  // Two read-only settings reports that were denied as destructive.
+  expectSafe(String.raw`if (Test-Path $ip) { $p = Get-Content $ip -Raw | ConvertFrom-Json; $p.plugins.PSObject.Properties | ForEach-Object { "$($_.Name) scope=$(@($_.Value | ForEach-Object { $_.scope }) -join '/')" } } else { "not found" }`);
+  expectSafe(String.raw`if ($j.hooks) { $j.hooks.PSObject.Properties | ForEach-Object { $ev = $_.Name; foreach ($g in $_.Value) { foreach ($h in $g.hooks) { $c = "$($h.command)"; if ($c.Length -gt 160) { $c = $c.Substring(0,160) + '...' }; "$ev [$($g.matcher)] $($h.type) timeout=$($h.timeout) :: $c" } } } }`);
+});
+
+test('still classifies destructive commands under ordinary nesting and bounds the scan', () => {
+  const nest = (depth, body) => {
+    let command = body;
+    for (let level = 0; level < depth; level += 1) {
+      command = `if ($true) { ${command} }`;
+    }
+    return command;
+  };
+  const destructive = 'Remove-Item -Recurse -Force C:/tmp/demo';
+
+  // 8 levels is the last depth that is scanned; 9 fails closed.
+  expectRules(nest(8, destructive), [RULES.REMOVE_RECURSE, RULES.REMOVE_FORCE]);
+  expectRules(nest(9, destructive), [RULES.SCAN_DEPTH_EXCEEDED]);
 });
 
 test('classifies destructive commands in executable PowerShell containers', () => {
@@ -916,6 +946,136 @@ test('handles empty and non-string commands', () => {
 test('handles a trailing backtick without throwing or inventing a finding', () => {
   assert.doesNotThrow(() => classify('Write-Output safe`'));
   expectSafe('Write-Output safe`');
+});
+
+const GIT_RULE = 'powershell.git.destructive';
+const gitStub = tokens => tokens[0] === 'git' && tokens.includes('reset') && tokens.includes('--hard');
+const gitOptions = Object.freeze({ isDestructiveExternalCommand: gitStub });
+
+function classifyWithGit(command) {
+  const findings = classifyPowerShellDestructiveCommand(command, gitOptions);
+  assert.ok(Array.isArray(findings), 'classifier must return an array');
+  return findings;
+}
+
+function nestIf(depth, body) {
+  let command = body;
+  for (let level = 0; level < depth; level += 1) command = `if($true){${command}}`;
+  return command;
+}
+
+test('exposes the destructive git rule id', () => {
+  assert.strictEqual(RULE_IDS.GIT_DESTRUCTIVE, GIT_RULE);
+});
+
+test('flags a supplied destructive external command at depth 0 and in compact blocks', () => {
+  assert.deepStrictEqual(classifyWithGit('git reset --hard'), [GIT_RULE]);
+  assert.deepStrictEqual(classifyWithGit('if($a){git reset --hard}'), [GIT_RULE]);
+  assert.deepStrictEqual(classifyWithGit('Write-Output ok; git reset --hard'), [GIT_RULE]);
+});
+
+test('flags the destructive external command at every nesting depth up to the scan limit', () => {
+  for (let depth = 0; depth <= 8; depth += 1) {
+    const command = nestIf(depth, 'git reset --hard');
+    assert.deepStrictEqual(classifyWithGit(command), [GIT_RULE], `depth ${depth}: ${command}`);
+  }
+});
+
+test('keeps depth 9 failing closed with only the scan-depth finding', () => {
+  const command = nestIf(9, 'git reset --hard');
+  assert.deepStrictEqual(classifyWithGit(command), [RULES.SCAN_DEPTH_EXCEEDED]);
+});
+
+test('flags the destructive external command inside script-block and shell containers', () => {
+  const commands = [
+    '1,2 | ForEach-Object { git reset --hard }',
+    '& { git reset --hard }',
+    '& {git reset --hard}',
+    '. { git reset --hard }',
+    'function wipe { git reset --hard }; wipe',
+    'function wipe { if($a){git reset --hard} }; if($b){wipe}',
+    'pwsh -Command "git reset --hard"',
+    "pwsh -NoProfile -Command 'if($true){git reset --hard}'",
+    'cmd /c pwsh -Command "git reset --hard"',
+    "@'\ngit reset --hard\n'@ | pwsh -Command -",
+    "Invoke-Expression @'\ngit reset --hard\n'@",
+    '@"\n$(git reset --hard)\n"@',
+    '$(git reset --hard)',
+    'Write-Output "$(git reset --hard)"',
+  ];
+  for (const command of commands) {
+    assert.ok(classifyWithGit(command).includes(GIT_RULE), `should flag: ${command}`);
+  }
+});
+
+test('flags a destructive git run through Start-Process with a static argument list', () => {
+  const commands = [
+    'Start-Process git "reset --hard"',
+    "Start-Process git 'reset','--hard'",
+    'Start-Process -FilePath git -ArgumentList reset,--hard -Wait',
+    'if($a){Start-Process git -ArgumentList "reset --hard"}',
+  ];
+  for (const command of commands) {
+    assert.ok(classifyWithGit(command).includes(GIT_RULE), `should flag: ${command}`);
+  }
+  assert.deepStrictEqual(classifyWithGit('Start-Process git "status"'), []);
+  assert.deepStrictEqual(classify('Start-Process git "reset --hard"'), []);
+});
+
+test('fails closed when the supplied predicate throws', () => {
+  const options = {
+    isDestructiveExternalCommand: () => {
+      throw new Error('boom');
+    },
+  };
+  assert.deepStrictEqual(classifyPowerShellDestructiveCommand('git reset --hard', options), [GIT_RULE]);
+  assert.deepStrictEqual(classifyPowerShellDestructiveCommand('', options), []);
+});
+
+test('keeps flagging statement-level $(...) string output, matching the existing conservative scan', () => {
+  assert.deepStrictEqual(classifyWithGit("$('git reset --hard')"), [GIT_RULE]);
+  assert.deepStrictEqual(classifyWithGit("Write-Output $('git reset --hard')"), []);
+});
+
+test('does not flag the external command when it is only text', () => {
+  const commands = [
+    "Write-Output 'git reset --hard'",
+    'Write-Output "git reset --hard"',
+    '# git reset --hard',
+    'Write-Output ok # git reset --hard',
+    '<# git reset --hard #> Write-Output ok',
+    "if($a){Write-Output 'git reset --hard'}",
+    'if($a){git status}',
+    'git reset --soft HEAD~1',
+  ];
+  for (const command of commands) {
+    assert.deepStrictEqual(classifyWithGit(command), [], `should be safe: ${command}`);
+  }
+});
+
+test('adds no git finding without the predicate option', () => {
+  const commands = [
+    'git reset --hard',
+    'if($a){git reset --hard}',
+    nestIf(5, 'git reset --hard'),
+    '& { git reset --hard }',
+  ];
+  for (const command of commands) {
+    assert.deepStrictEqual(classify(command), [], `should be safe without option: ${command}`);
+    assert.deepStrictEqual(classifyPowerShellDestructiveCommand(command, {}), []);
+    assert.deepStrictEqual(classifyPowerShellDestructiveCommand(command, undefined), []);
+  }
+});
+
+test('combines the git finding with other findings and ignores a non-function predicate', () => {
+  assert.deepStrictEqual(
+    [...classifyWithGit('git reset --hard; Remove-Item -Force C:/tmp/demo')].sort(),
+    [GIT_RULE, RULES.REMOVE_FORCE].sort()
+  );
+  assert.deepStrictEqual(
+    classifyPowerShellDestructiveCommand('git reset --hard', { isDestructiveExternalCommand: 'yes' }),
+    []
+  );
 });
 
 console.log(`\nResults: Passed: ${passed}, Failed: ${failed}`);
